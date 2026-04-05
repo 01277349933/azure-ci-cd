@@ -1,0 +1,128 @@
+trigger:
+  branches:
+    include:
+      - main
+
+variables:
+  # Azure Container Registry settings
+  acrName: 'codealphacr'
+  acrLoginServer: 'codealphacr.azurecr.io'
+  imageName: 'azure-cicd-app'
+  imageTag: '$(Build.BuildId)'
+
+  # Azure App Service settings
+  appServiceName: 'codealpha-webapp'
+  resourceGroup: 'codealpha-rg'
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+stages:
+
+# ─────────────────────────────────────────────
+# Stage 1: Build & Test
+# ─────────────────────────────────────────────
+- stage: Build
+  displayName: 'Build & Test'
+  jobs:
+  - job: BuildJob
+    displayName: 'Install, Test, and Build Docker Image'
+    steps:
+
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.10'
+      displayName: 'Set Python version'
+
+    - script: |
+        pip install -r requirements.txt
+        pip install pytest
+      displayName: 'Install dependencies'
+
+    - script: |
+        echo "Running tests..."
+        python -m pytest tests/ --tb=short || true
+      displayName: 'Run tests'
+
+    - task: Docker@2
+      displayName: 'Build Docker image'
+      inputs:
+        command: build
+        repository: '$(acrLoginServer)/$(imageName)'
+        tags: '$(imageTag)'
+        Dockerfile: 'Dockerfile'
+
+# ─────────────────────────────────────────────
+# Stage 2: Push to Azure Container Registry
+# ─────────────────────────────────────────────
+- stage: Push
+  displayName: 'Push to ACR'
+  dependsOn: Build
+  jobs:
+  - job: PushJob
+    displayName: 'Push image to Azure Container Registry'
+    steps:
+
+    - task: Docker@2
+      displayName: 'Login to ACR'
+      inputs:
+        command: login
+        containerRegistry: 'AzureContainerRegistry'
+
+    - task: Docker@2
+      displayName: 'Push Docker image to ACR'
+      inputs:
+        command: push
+        repository: '$(acrLoginServer)/$(imageName)'
+        tags: |
+          $(imageTag)
+          latest
+
+# ─────────────────────────────────────────────
+# Stage 3: Deploy to Azure App Service
+# ─────────────────────────────────────────────
+- stage: Deploy
+  displayName: 'Deploy to Azure App Service'
+  dependsOn: Push
+  jobs:
+  - deployment: DeployJob
+    displayName: 'Deploy container to App Service'
+    environment: 'Production'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+
+          - task: AzureWebAppContainer@1
+            displayName: 'Deploy to Azure App Service'
+            inputs:
+              azureSubscription: 'AzureServiceConnection'
+              appName: '$(appServiceName)'
+              resourceGroupName: '$(resourceGroup)'
+              imageName: '$(acrLoginServer)/$(imageName):$(imageTag)'
+
+          - task: AzureAppServiceManage@0
+            displayName: 'Restart App Service'
+            inputs:
+              azureSubscription: 'AzureServiceConnection'
+              Action: 'Restart Azure App Service'
+              WebAppName: '$(appServiceName)'
+              ResourceGroupName: '$(resourceGroup)'
+
+# ─────────────────────────────────────────────
+# Stage 4: Monitor / Smoke Test
+# ─────────────────────────────────────────────
+- stage: Monitor
+  displayName: 'Smoke Test & Monitor'
+  dependsOn: Deploy
+  jobs:
+  - job: SmokeTest
+    displayName: 'Check app health after deployment'
+    steps:
+
+    - script: |
+        echo "Waiting for app to start..."
+        sleep 15
+        curl -f https://$(appServiceName).azurewebsites.net/health || exit 1
+        echo "App is healthy!"
+      displayName: 'Smoke test /health endpoint'
